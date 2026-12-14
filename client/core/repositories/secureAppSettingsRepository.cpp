@@ -126,7 +126,15 @@ QStringList SecureAppSettingsRepository::siteIpList(const QVariant &value)
     QStringList result = value.toStringList();
     result.removeAll(QString());
     result.removeDuplicates();
-    return result;
+
+    QStringList filtered;
+    for (const QString &ip : result) {
+        if (NetworkUtilities::checkIpSubnetFormat(ip) && !NetworkUtilities::isUsableIPv4Range(ip)) {
+            continue;
+        }
+        filtered.append(ip);
+    }
+    return filtered;
 }
 
 void SecureAppSettingsRepository::setVpnSites(RouteMode mode, const QVariantMap &sites)

@@ -16,6 +16,7 @@ namespace amnezia
         static bool shouldRetryRouteAdd(const QStringList &routeIps, bool routesAdded, bool canRetry);
         static QStringList killSwitchAllowedIps(RouteMode mode, bool killSwitchEnabled, const QStringList &routeIps);
         static QStringList cachedSiteIps(const QVariantMap &sites);
+        static int dnsRetryDelayMs(int attempt);
     };
 }
 

@@ -52,9 +52,14 @@ QStringList SplitTunnelRoutePlanner::cachedSiteIps(const QVariantMap &sites)
 
     QStringList result;
     for (const QString &ip : std::as_const(ips)) {
-        if (NetworkUtilities::checkIpSubnetFormat(ip) && !result.contains(ip)) {
+        if (NetworkUtilities::isUsableIPv4Range(ip) && !result.contains(ip)) {
             result.append(ip);
         }
     }
     return result;
+}
+
+int SplitTunnelRoutePlanner::dnsRetryDelayMs(int attempt)
+{
+    return qMin(5000 << qMin(qMax(0, attempt), 7), 600000);
 }

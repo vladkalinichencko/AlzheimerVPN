@@ -18,6 +18,18 @@ class SplitTunnelingTests : public QObject
                                          Q_ARG(QString, host), Q_ARG(QHostInfo, info)));
     }
 
+    static void deliverCache(IpSplitTunnelingController &controller, RouteMode mode, const QString &host, QHostInfo info)
+    {
+        const QString key = controller.cacheLookupKey(mode, host);
+        auto it = controller.m_cacheLookups.find(key);
+        QVERIFY(it != controller.m_cacheLookups.end());
+        const int id = it->lookupId;
+        QVERIFY(id >= 0);
+        QHostInfo::abortHostLookup(id);
+        info.setLookupId(id);
+        controller.handleCacheLookupResult(mode, host, info);
+    }
+
 private slots:
     void liveResolverReachesSuccessAndFailure()
     {
@@ -171,6 +183,181 @@ private slots:
         ips.sort();
         QCOMPARE(ips, (QStringList {"198.51.100.4", "203.0.113.5", "203.0.113.6", "203.0.113.9"}));
         QVERIFY(amnezia::SplitTunnelRoutePlanner::cachedSiteIps({}).isEmpty());
+    }
+
+    void placeholderAddressesAreFiltered()
+    {
+        const QStringList stored { "192.0.2.1", "240.0.0.67", "198.51.100.0/24", "240.0.0.0/4", "" };
+        QCOMPARE(SecureAppSettingsRepository::siteIpList(QVariant(stored)),
+                 (QStringList { "192.0.2.1", "198.51.100.0/24" }));
+        const QVariantMap sites {
+            { "host.example", QStringList { "192.0.2.1", "240.0.0.67" } },
+            { "240.0.0.5", QStringList { } },
+        };
+        QCOMPARE(amnezia::SplitTunnelRoutePlanner::cachedSiteIps(sites), QStringList { "192.0.2.1" });
+
+        SecureQSettings settings("SplitTunnelingTests", "Memory", nullptr, false);
+        SecureAppSettingsRepository repository(&settings);
+        IpSplitTunnelingController controller(&repository);
+        controller.addSites({ { "filtered.invalid", { "192.0.2.7", "240.0.0.67", "240.0.0.0/4" } } }, true);
+        QCOMPARE(controller.getCurrentSites().first().second, QStringList { "192.0.2.7" });
+        QCOMPARE(SecureAppSettingsRepository::siteIpList(
+                         repository.vpnSites(controller.getRouteMode()).value("filtered.invalid")),
+                 QStringList { "192.0.2.7" });
+    }
+
+    void routeModeChangeCancelsBackgroundLookups()
+    {
+        SecureQSettings settings("SplitTunnelingTests", "Memory", nullptr, false);
+        SecureAppSettingsRepository repository(&settings);
+        repository.setRouteMode(RouteMode::VpnOnlyForwardSites);
+        repository.setSitesSplitTunnelingEnabled(true);
+        repository.addVpnSite(RouteMode::VpnOnlyForwardSites, "shared.test", { });
+        repository.addVpnSite(RouteMode::VpnAllExceptSites, "shared.test", { "192.0.2.1" });
+        IpSplitTunnelingController controller(&repository);
+        controller.setVpnConnected(true);
+        const QString key = controller.cacheLookupKey(RouteMode::VpnOnlyForwardSites, "shared.test");
+        const int lookupId = controller.m_cacheLookups.value(key).lookupId;
+        QVERIFY(lookupId >= 0);
+
+        QHostInfo stale;
+        stale.setLookupId(lookupId);
+        stale.setAddresses({ QHostAddress("192.0.2.50") });
+        controller.setRouteMode(RouteMode::VpnAllExceptSites);
+        QVERIFY(!controller.m_cacheLookups.contains(key));
+        controller.handleCacheLookupResult(RouteMode::VpnOnlyForwardSites, "shared.test", stale);
+        QCOMPARE(controller.getCurrentSites().first().second, QStringList { "192.0.2.1" });
+        QCOMPARE(controller.siteCheck("shared.test").state, State::Unchecked);
+        QCOMPARE(SecureAppSettingsRepository::siteIpList(
+                         repository.vpnSites(RouteMode::VpnAllExceptSites).value("shared.test")),
+                 QStringList { "192.0.2.1" });
+    }
+
+    void retryDelayMatchesDaemonBackoff()
+    {
+        QCOMPARE(amnezia::SplitTunnelRoutePlanner::dnsRetryDelayMs(0), 5000);
+        QCOMPARE(amnezia::SplitTunnelRoutePlanner::dnsRetryDelayMs(1), 10000);
+        QCOMPARE(amnezia::SplitTunnelRoutePlanner::dnsRetryDelayMs(7), 600000);
+        QCOMPARE(amnezia::SplitTunnelRoutePlanner::dnsRetryDelayMs(20), 600000);
+    }
+
+    void backgroundRefreshRetriesUntilSuccessAndUpdatesRow()
+    {
+        SecureQSettings settings("SplitTunnelingTests", "Memory", nullptr, false);
+        SecureAppSettingsRepository repository(&settings);
+        repository.setRouteMode(RouteMode::VpnOnlyForwardSites);
+        repository.setSitesSplitTunnelingEnabled(true);
+        repository.addVpnSite(RouteMode::VpnOnlyForwardSites, "retry.test", { });
+        IpSplitTunnelingController controller(&repository);
+        IpSplitTunnelingModel model;
+        model.setController(&controller);
+        connect(&repository, &SecureAppSettingsRepository::sitesChanged, &model,
+                [&] { model.updateModel(controller.getCurrentSites()); });
+        model.updateModel(controller.getCurrentSites());
+        QSignalSpy sitesChanged(&repository, &SecureAppSettingsRepository::sitesChanged);
+
+        controller.setVpnConnected(true);
+        const QString key = controller.cacheLookupKey(RouteMode::VpnOnlyForwardSites, "retry.test");
+        QVERIFY(controller.m_cacheLookups.contains(key));
+        QVERIFY(controller.m_cacheLookups.value(key).lookupId >= 0);
+
+        QHostInfo failure;
+        failure.setError(QHostInfo::HostNotFound);
+        failure.setErrorString("Host not found");
+        deliverCache(controller, RouteMode::VpnOnlyForwardSites, "retry.test", failure);
+        QCOMPARE(controller.siteCheck("retry.test").state, State::Failed);
+        QCOMPARE(controller.siteCheck("retry.test").error, QString("Host not found"));
+        QCOMPARE(controller.getCurrentSites().first().second, QStringList());
+        QVERIFY(model.data(model.index(0), IpSplitTunnelingModel::CheckFailedRole).toBool());
+        QCOMPARE(controller.m_cacheLookups.value(key).failures, 1);
+        QCOMPARE(controller.m_cacheLookups.value(key).lookupId, -1);
+        QVERIFY(controller.m_cacheLookups.value(key).nextAttemptAt > QDateTime::currentMSecsSinceEpoch());
+        QVERIFY(controller.m_cacheRefreshTimer.isActive());
+        QCOMPARE(sitesChanged.count(), 0);
+
+        controller.refreshCachedSiteIps(RouteMode::VpnOnlyForwardSites);
+        QCOMPARE(controller.m_cacheLookups.value(key).lookupId, -1);
+        controller.m_cacheLookups[key].nextAttemptAt = 0;
+        controller.refreshCachedSiteIps(RouteMode::VpnOnlyForwardSites);
+        QVERIFY(controller.m_cacheLookups.value(key).lookupId >= 0);
+
+        QHostInfo success;
+        success.setAddresses({ QHostAddress("192.0.2.10"), QHostAddress("2001:db8::1") });
+        deliverCache(controller, RouteMode::VpnOnlyForwardSites, "retry.test", success);
+        QCOMPARE(controller.siteCheck("retry.test").state, State::Resolved);
+        QCOMPARE(controller.m_cacheLookups.value(key).failures, 0);
+        QVERIFY(controller.m_cacheLookups.value(key).nextAttemptAt > QDateTime::currentMSecsSinceEpoch());
+        QTRY_COMPARE_WITH_TIMEOUT(controller.getCurrentSites().first().second, QStringList({ "192.0.2.10" }), 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(sitesChanged.count(), 1, 1000);
+        QCOMPARE(SecureAppSettingsRepository::siteIpList(
+                         repository.vpnSites(RouteMode::VpnOnlyForwardSites).value("retry.test")),
+                 QStringList({ "192.0.2.10" }));
+        QVERIFY(model.data(model.index(0), IpSplitTunnelingModel::CheckSucceededRole).toBool());
+        QVERIFY(!model.data(model.index(0), IpSplitTunnelingModel::CheckFailedRole).toBool());
+    }
+
+    void backgroundRefreshBatchesResultsAndKeepsOldIps()
+    {
+        SecureQSettings settings("SplitTunnelingTests", "Memory", nullptr, false);
+        SecureAppSettingsRepository repository(&settings);
+        repository.setRouteMode(RouteMode::VpnAllExceptSites);
+        repository.setSitesSplitTunnelingEnabled(true);
+        repository.addVpnSite(RouteMode::VpnAllExceptSites, "stale.test", { "192.0.2.1" });
+        repository.addVpnSite(RouteMode::VpnAllExceptSites, "second.test", { "192.0.2.2" });
+        IpSplitTunnelingController controller(&repository);
+        QSignalSpy sitesChanged(&repository, &SecureAppSettingsRepository::sitesChanged);
+
+        controller.setVpnConnected(true);
+        const QString staleKey = controller.cacheLookupKey(RouteMode::VpnAllExceptSites, "stale.test");
+        const QString secondKey = controller.cacheLookupKey(RouteMode::VpnAllExceptSites, "second.test");
+        QVERIFY(controller.m_cacheLookups.value(staleKey).lookupId >= 0);
+        QVERIFY(controller.m_cacheLookups.value(secondKey).lookupId >= 0);
+
+        QHostInfo stale;
+        stale.setAddresses({ QHostAddress("192.0.2.10") });
+        QHostInfo second;
+        second.setAddresses({ QHostAddress("192.0.2.20") });
+        deliverCache(controller, RouteMode::VpnAllExceptSites, "stale.test", stale);
+        deliverCache(controller, RouteMode::VpnAllExceptSites, "second.test", second);
+        QTRY_COMPARE_WITH_TIMEOUT(sitesChanged.count(), 1, 1000);
+
+        QStringList staleIps;
+        QStringList secondIps;
+        for (const auto &site : controller.getCurrentSites()) {
+            if (site.first == "stale.test")
+                staleIps = site.second;
+            if (site.first == "second.test")
+                secondIps = site.second;
+        }
+        QCOMPARE(staleIps, (QStringList { "192.0.2.1", "192.0.2.10" }));
+        QCOMPARE(secondIps, (QStringList { "192.0.2.2", "192.0.2.20" }));
+        QCOMPARE(SecureAppSettingsRepository::siteIpList(
+                         repository.vpnSites(RouteMode::VpnAllExceptSites).value("stale.test")),
+                 (QStringList { "192.0.2.1", "192.0.2.10" }));
+    }
+
+    void cacheRefreshLimitsConcurrency()
+    {
+        SecureQSettings settings("SplitTunnelingTests", "Memory", nullptr, false);
+        SecureAppSettingsRepository repository(&settings);
+        repository.setRouteMode(RouteMode::VpnOnlyForwardSites);
+        repository.setSitesSplitTunnelingEnabled(true);
+        for (int i = 0; i < 12; ++i) {
+            repository.addVpnSite(RouteMode::VpnOnlyForwardSites, QString("host%1.test").arg(i), { });
+        }
+        IpSplitTunnelingController controller(&repository);
+        controller.setVpnConnected(true);
+        int inFlight = 0;
+        int queued = 0;
+        for (const auto &state : controller.m_cacheLookups) {
+            if (state.lookupId >= 0)
+                ++inFlight;
+            if (state.queued)
+                ++queued;
+        }
+        QCOMPARE(inFlight, 8);
+        QCOMPARE(queued, 4);
+        controller.cancelCacheLookups();
     }
 };
 

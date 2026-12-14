@@ -202,6 +202,15 @@ bool NetworkUtilities::checkIpSubnetFormat(const QString &ip)
         return false;
 }
 
+bool NetworkUtilities::isUsableIPv4Range(const QString &ip)
+{
+    if (!checkIpSubnetFormat(ip))
+        return false;
+
+    const QHostAddress address(ip.section('/', 0, 0));
+    return (address.toIPv4Address() >> 24) < 240;
+}
+
 // static
 int NetworkUtilities::AdapterIndexTo(const QHostAddress& dst) {
 #ifdef Q_OS_WIN

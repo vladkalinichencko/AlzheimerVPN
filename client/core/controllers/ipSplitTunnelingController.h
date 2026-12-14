@@ -57,6 +57,21 @@ private slots:
     void onHostResolved(const QString &hostname, const QHostInfo &hostInfo);
 
 private:
+    struct CacheLookupState
+    {
+        int failures = 0;
+        qint64 nextAttemptAt = 0;
+        int lookupId = -1;
+        bool queued = false;
+    };
+    struct CacheLookupTarget
+    {
+        RouteMode mode = RouteMode::VpnAllSites;
+        QString host;
+    };
+
+    friend class SplitTunnelingTests;
+
     void fillSites();
     bool addSiteInternal(const QString &hostname, const QStringList &ips);
     QString normalizeHostname(const QString &hostname) const;
@@ -64,13 +79,28 @@ private:
     void processSiteAfterResolve(const QString &hostname, const QStringList &ips);
     void processSite(const QString &hostname, const QStringList &ips);
     void refreshCachedSiteIps(RouteMode mode);
+    bool canRefreshCacheHost(RouteMode mode, const QString &host) const;
+    QString cacheLookupKey(RouteMode mode, const QString &host) const;
+    void pumpCacheLookupQueue();
+    void handleCacheLookupResult(RouteMode mode, const QString &host, const QHostInfo &info);
+    void scheduleNextCacheRefresh();
+    void queueResolvedCacheIps(RouteMode mode, const QString &host, const QStringList &ips);
+    void flushPendingCacheIps();
+    void updateSiteCheckFromCache(const QString &host, bool success, const QString &error);
+    void cancelCacheLookup(RouteMode mode, const QString &host);
+    void cancelCacheLookups();
     void clearChecks();
 
     SecureAppSettingsRepository* m_appSettingsRepository;
     RouteMode m_currentRouteMode;
     QVector<QPair<QString, QStringList>> m_sites;
     QMap<QString, SiteCheck> m_siteChecks;
-    QMap<QString, qint64> m_cacheIpLookupAt;
+    QMap<QString, CacheLookupState> m_cacheLookups;
+    QVector<CacheLookupTarget> m_cacheLookupQueue;
+    int m_cacheLookupsPending = 0;
+    QMap<RouteMode, QMap<QString, QStringList>> m_pendingCacheIps;
+    QTimer m_cacheRefreshTimer;
+    QTimer m_cacheBatchTimer;
     QTimer m_failedSitesRecheckTimer;
     bool m_vpnConnected = false;
 };

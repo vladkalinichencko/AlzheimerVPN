@@ -6,6 +6,7 @@
 #define DAEMON_H
 
 #include <QDateTime>
+#include <QHash>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
@@ -110,8 +111,8 @@ class Daemon : public QObject {
   int m_splitTunnelDnsGeneration = 0;
   bool m_splitTunnelDnsKillSwitchEnabled = false;
   QTimer m_splitTunnelDnsRetryTimer;
-  QSet<QString> m_splitTunnelDnsRetryHosts;
-  int m_splitTunnelDnsRetryAttempt = 0;
+  QHash<QString, int> m_splitTunnelDnsRetryAttempts;
+  QHash<QString, qint64> m_splitTunnelDnsRetryDueAt;
 };
 
 #endif  // DAEMON_H

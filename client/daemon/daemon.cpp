@@ -14,6 +14,7 @@
 #include <QMetaEnum>
 #include <QTimer>
 
+#include "core/utils/splitTunnelRoutePlanner.h"
 #include "core/utils/splitTunnelRule.h"
 #include "killswitch.h"
 #include "leakdetector.h"
@@ -49,11 +50,20 @@ Daemon::Daemon(QObject* parent) : QObject(parent) {
 
   m_splitTunnelDnsRetryTimer.setSingleShot(true);
   connect(&m_splitTunnelDnsRetryTimer, &QTimer::timeout, this, [this]() {
-    const QStringList hosts = m_splitTunnelDnsRetryHosts.values();
-    m_splitTunnelDnsRetryHosts.clear();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QStringList hosts;
+    for (auto it = m_splitTunnelDnsRetryDueAt.begin(); it != m_splitTunnelDnsRetryDueAt.end();) {
+      if (it.value() <= now) {
+        hosts.append(it.key());
+        it = m_splitTunnelDnsRetryDueAt.erase(it);
+      } else {
+        ++it;
+      }
+    }
     if (!hosts.isEmpty()) {
       refreshSplitTunnelDnsRoutes(hosts);
     }
+    scheduleSplitTunnelDnsRetry();
   });
 }
 
@@ -765,10 +775,15 @@ void Daemon::refreshSplitTunnelDnsRoutes(const QStringList& hosts) {
       }
       ips.removeDuplicates();
       if (!ips.isEmpty()) {
-        m_splitTunnelDnsRetryHosts.remove(host);
+        m_splitTunnelDnsRetryAttempts.remove(host);
+        m_splitTunnelDnsRetryDueAt.remove(host);
         onSplitTunnelHostResolved(host, ips);
       } else {
-        m_splitTunnelDnsRetryHosts.insert(host);
+        const int attempt = m_splitTunnelDnsRetryAttempts.value(host, 0);
+        m_splitTunnelDnsRetryAttempts.insert(host, attempt + 1);
+        m_splitTunnelDnsRetryDueAt.insert(
+            host, QDateTime::currentMSecsSinceEpoch() +
+                      amnezia::SplitTunnelRoutePlanner::dnsRetryDelayMs(attempt));
         logger.warning() << "Split-tunnel DNS refresh failed for" << host
                          << info.errorString();
         scheduleSplitTunnelDnsRetry();
@@ -779,22 +794,31 @@ void Daemon::refreshSplitTunnelDnsRoutes(const QStringList& hosts) {
 
 void Daemon::scheduleSplitTunnelDnsRetry()
 {
-  if (m_splitTunnelDnsRetryTimer.isActive()) {
+  if (m_splitTunnelDnsRetryDueAt.isEmpty()) {
+    m_splitTunnelDnsRetryTimer.stop();
     return;
   }
-  const int delayMs = qMin(5000 << qMin(m_splitTunnelDnsRetryAttempt, 7), 600000);
-  ++m_splitTunnelDnsRetryAttempt;
-  logger.info() << "Split-tunnel DNS retry scheduled in" << delayMs
-                << "ms attempt=" << m_splitTunnelDnsRetryAttempt
-                << "pending=" << m_splitTunnelDnsRetryHosts.size();
+  qint64 earliest = 0;
+  for (auto it = m_splitTunnelDnsRetryDueAt.constBegin();
+       it != m_splitTunnelDnsRetryDueAt.constEnd(); ++it) {
+    if (earliest == 0 || it.value() < earliest) {
+      earliest = it.value();
+    }
+  }
+  const qint64 delay =
+      qMax<qint64>(0, earliest - QDateTime::currentMSecsSinceEpoch());
+  const int delayMs = static_cast<int>(qMin<qint64>(delay, 600000));
+  m_splitTunnelDnsRetryTimer.stop();
   m_splitTunnelDnsRetryTimer.start(delayMs);
+  logger.info() << "Split-tunnel DNS retry scheduled in" << delayMs
+                << "ms pending=" << m_splitTunnelDnsRetryDueAt.size();
 }
 
 void Daemon::resetSplitTunnelDnsRetry()
 {
   m_splitTunnelDnsRetryTimer.stop();
-  m_splitTunnelDnsRetryHosts.clear();
-  m_splitTunnelDnsRetryAttempt = 0;
+  m_splitTunnelDnsRetryAttempts.clear();
+  m_splitTunnelDnsRetryDueAt.clear();
 }
 
 void Daemon::onSplitTunnelHostResolved(const QString& host,
