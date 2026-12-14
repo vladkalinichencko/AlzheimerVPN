@@ -18,7 +18,9 @@ The upstream client can exclude sites from the VPN, but that mostly works with s
 
 - URL-like input is reduced to the hostname that routing can actually use.
 - Exact host rules are prewarmed on connect and reconnect. The daemon starts resolving the known host list immediately, without making VPN startup wait for the whole list to finish.
+- While the VPN is connected, cached addresses for exact host rules are refreshed in the background. A failed refresh keeps the previous addresses, marks the row as failed, and retries that host with exponential backoff from 5 seconds up to 10 minutes. Refresh lookups are capped at eight concurrent requests, and successful IP updates are batched before saving.
 - Every IPv4 address returned for a matching hostname is added as a bypass route, instead of keeping only one saved address for the site.
+- Reserved `240.0.0.0/4` placeholder addresses and subnets are ignored when loading, importing, saving, and planning split-tunnel routes.
 - Later DNS answers are also observed. If a matching hostname resolves to more IPs while the VPN is already connected, those IPs are added to the same bypass set.
 - A newer DNS answer for the same hostname does not immediately discard older learned IPs during the current session. This avoids breaking browsers that still hold an existing connection or cached address while DNS rotates.
 - Wildcard hostnames are supported on macOS by matching observed system DNS responses. This adds support for rules such as `*.example.com`, which are not practical to represent as a fixed IP list ahead of time.
@@ -74,7 +76,7 @@ This fork updates Apple-platform build and runtime glue around the current imple
 ### 🛠 Stability Fixes Summary
 
 - URL-like split-tunneling input is normalized to a routable hostname; scheme, path, whitespace and casing no longer break a rule.
-- Domain split-tunnel rules are resolved to concrete IPv4 routes at connect time, with a single DNS re-resolution retry on partial route failure.
+- Domain split-tunnel rules are resolved to concrete IPv4 routes at connect time; failed per-host lookups are retried independently with exponential backoff from 5 seconds to 10 minutes, capped at eight concurrent refresh lookups.
 - DNS-derived split-tunnel routes are refreshed from observed DNS answers and retained for the active session, so rotated CDN IPs and browser-cached addresses do not break mid-load.
 - Xray split tunneling has a domain-routing fallback: sniffed HTTP/TLS/QUIC hostnames that match the split list are sent to a direct outbound even when the kernel route table has not learned the IP yet.
 - macOS route monitor no longer marks a route as added when the kernel route add actually failed.
